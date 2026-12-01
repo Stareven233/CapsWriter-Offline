@@ -26,6 +26,17 @@ class ServerConfig:
     log_level = 'DEBUG'        # 日志级别：'DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'
     aligner_idle_timeout = 10  # 对齐引擎空闲多少秒后自动释放显存 (0 表示不释放)
 
+    # 文件转录 VAD。CUDA 需使用包含 CUDA provider 的 sherpa-onnx 构建。
+    file_vad_enabled = True
+    file_vad_provider = 'cpu'  # 'cpu' 或 'cuda'
+    file_vad_threshold = 0.25  # 降低阈值以提高轻声语音召回率
+    file_vad_min_silence_duration = 0.45
+    file_vad_min_speech_duration = 0.10
+    file_vad_max_speech_duration = 60.0
+    file_vad_padding = 0.50  # 检测区间两端补入原始音频，避免切掉轻音
+    file_vad_merge_gap = 0.60  # 合并短停顿，减少 ASR 片段切分
+    file_vad_fallback_rms = 0.003  # 未检出语音但音频有明显能量时回退完整片段
+
     # GPU 预加速配置（有识别任务时，提前调高显存频率，降低延迟，需管理员权限运行）
     gpu_boost_enabled = False                   # 总开关，默认关闭
     gpu_boost_cmd = 'nvidia-smi -lmc 9000'      # GPU 预加速命令，锁定显存频率到9000MHz（根据实际 GPU 调整）
@@ -50,6 +61,9 @@ class ModelPaths:
 
     # 基础目录
     model_dir = Path() / 'models'
+
+    # Silero VAD ONNX 模型
+    silero_vad_model = model_dir / 'VAD' / 'silero_vad.onnx'
 
     # Paraformer 模型路径
     paraformer_dir = model_dir / 'Paraformer' / "speech_paraformer-large-vad-punc_asr_nat-zh-cn-16k-common-vocab8404-onnx"

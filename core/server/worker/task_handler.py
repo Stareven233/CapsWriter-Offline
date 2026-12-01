@@ -74,17 +74,19 @@ class TaskHandler:
         self.recognizer = None
         self.punc_model = None
         self.aligner = None
+        self.vad = None
         self.pipeline = None
 
         self.buffer = TaskBuffer(state)
         self.gpu_boost = GpuBoostManager(state)
 
-    def set_engine(self, recognizer, punc_model=None, aligner=None):
+    def set_engine(self, recognizer, punc_model=None, aligner=None, vad=None):
         """注入识别引擎实例并初始化管线"""
         self.recognizer = recognizer
         self.punc_model = punc_model
         self.aligner = aligner
-        self.pipeline = TaskPipeline(recognizer, punc_model, aligner, self.state)
+        self.vad = vad
+        self.pipeline = TaskPipeline(recognizer, punc_model, aligner, self.state, vad)
 
     def drain_queue(self) -> bool:
         """Drain 队列中所有任务到缓冲区。Returns: False = 退出信号。"""

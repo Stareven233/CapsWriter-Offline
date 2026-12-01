@@ -146,6 +146,7 @@ cython_debug/
 # --- 本项目特定忽略 ---
 
 # 模型文件（体积巨大，只保留下载链接）
+models/*
 models/*/*/
 models/*.py
 

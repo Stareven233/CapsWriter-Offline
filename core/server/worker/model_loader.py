@@ -27,6 +27,7 @@ class ModelLoader:
         self.recognizer = None
         self.punc_model = None
         self.aligner = None
+        self.vad = None
 
     def load(self):
         """
@@ -59,6 +60,8 @@ class ModelLoader:
             if EngineCapabilities.TIMESTAMPS not in caps:
                 self._load_align_model()
 
+            self._load_vad()
+
             # 5. 加载热词 (如果引擎支持 HOTWORDS 能力)
             if EngineCapabilities.HOTWORDS in caps and Config.hotwords_path.exists():
                 hotwords = [l.strip() for l in Config.hotwords_path.read_text('utf-8').splitlines() 
@@ -83,12 +86,56 @@ class ModelLoader:
         # 挂载代理而非实体模型，实现按需加载与自动释放
         self.aligner = ManagedAlignerProxy(timeout_sec=Config.aligner_idle_timeout)
 
+    def _load_vad(self):
+        """加载文件 VAD。模型或 provider 不可用时保留原始 ASR 路径。"""
+        if not Config.file_vad_enabled:
+            logger.info("文件 VAD 已关闭")
+            return
+
+        if not ModelPaths.silero_vad_model.is_file():
+            logger.warning(
+                f"未找到 VAD 模型: {ModelPaths.silero_vad_model}，文件转录将使用完整音频"
+            )
+            return
+
+        from .vad import FileVad
+
+        vad_options = {
+            'model_path': ModelPaths.silero_vad_model,
+            'threshold': Config.file_vad_threshold,
+            'min_silence_duration': Config.file_vad_min_silence_duration,
+            'min_speech_duration': Config.file_vad_min_speech_duration,
+            'max_speech_duration': Config.file_vad_max_speech_duration,
+            'padding': Config.file_vad_padding,
+            'merge_gap': Config.file_vad_merge_gap,
+        }
+        requested_provider = Config.file_vad_provider.lower()
+        try:
+            self.vad = FileVad(provider=requested_provider, **vad_options)
+        except Exception as e:
+            if requested_provider == 'cpu':
+                logger.warning(f"VAD 初始化失败，文件转录将使用完整音频: {e}", exc_info=True)
+                return
+
+            logger.warning(f"VAD provider={requested_provider} 初始化失败，改用 CPU: {e}")
+            try:
+                self.vad = FileVad(provider='cpu', **vad_options)
+            except Exception as cpu_error:
+                logger.warning(
+                    f"CPU VAD 初始化失败，文件转录将使用完整音频: {cpu_error}",
+                    exc_info=True,
+                )
+                return
+
+        logger.info(f"文件 VAD 已加载，provider={self.vad.provider}")
+
     def cleanup(self):
         """释放模型资源"""
         if self.recognizer and hasattr(self.recognizer, 'cleanup'):
             self.recognizer.cleanup()
         if self.aligner and hasattr(self.aligner, 'cleanup'):
             self.aligner.cleanup()
+        self.vad = None
         self.recognizer = None
         self.punc_model = None
         self.aligner = None

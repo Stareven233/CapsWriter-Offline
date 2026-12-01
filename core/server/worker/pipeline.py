@@ -9,6 +9,7 @@
 
 import re
 import time
+import numpy as np
 from core.server.state import WorkerState, console
 from core.server.schema import Task, Result
 from core.server.formatter import TextFormatter
@@ -35,12 +36,42 @@ class TaskPipeline:
     基于任务源（mic/file）和引擎能力（Capabilities）自适应调整流水线深度。
     """
 
-    def __init__(self, recognizer, punc_model=None, aligner=None, state: WorkerState = None):
+    def __init__(self, recognizer, punc_model=None, aligner=None, state: WorkerState = None, vad=None):
         self.recognizer = recognizer
         self.punc_model = punc_model
         self.aligner = aligner
+        self.vad = vad
         self.formatter = TextFormatter(punc_model)
         self.state = state or WorkerState()
+
+    def _recognize_samples(self, task: Task, samples, offset_sec: float = 0.0):
+        """识别单个语音区间，并在需要时生成区间内时间戳。"""
+        stream = self.recognizer.create_stream()
+        stream.accept_waveform(task.samplerate, samples)
+        self.recognizer.decode_stream(stream, context=task.context, language=task.language)
+
+        timestamps_include_offset = False
+        if (
+            task.type == 'file'
+            and EngineCapabilities.TIMESTAMPS not in self.recognizer.capabilities
+            and self.aligner
+            and stream.result.text.strip()
+        ):
+            align_res = self.aligner.align(
+                audio=samples,
+                text=stream.result.text,
+                language=task.language,
+                offset_sec=offset_sec,
+            )
+            if align_res and align_res.items:
+                stream.result.tokens = [item.text for item in align_res.items]
+                stream.result.timestamps = [item.start_time for item in align_res.items]
+                timestamps_include_offset = True
+
+        timestamps = list(stream.result.timestamps)
+        if not timestamps_include_offset:
+            timestamps = [timestamp + offset_sec for timestamp in timestamps]
+        return stream.result.text, stream.result.tokens, timestamps
 
     def _process_simple_merge(self, result: Result, stream_result_text: str) -> None:
         """ 处理简单文本拼接（主要输出，用于语音输入） """
@@ -80,39 +111,61 @@ class TaskPipeline:
                 result.is_final = task.is_final
                 return result
 
-            # 3. 执行识别推理
-            stream = self.recognizer.create_stream()
-            stream.accept_waveform(task.samplerate, samples)
-            self.recognizer.decode_stream(stream, context=task.context, language=task.language)
+            # 仅文件转录执行 VAD，实时麦克风继续走原有完整片段识别。
+            speech_regions = [(0, len(samples))]
+            if task.type == 'file' and self.vad:
+                try:
+                    detected = self.vad.detect(samples)
+                    if detected:
+                        speech_regions = [(region.start, region.end) for region in detected]
+                    else:
+                        rms = float(np.sqrt(np.mean(np.square(samples, dtype=np.float64))))
+                        if rms < Config.file_vad_fallback_rms:
+                            speech_regions = []
+                        else:
+                            logger.warning(
+                                f"VAD 未检出语音但音频能量较高 (RMS={rms:.5f})，"
+                                "回退识别完整片段"
+                            )
+                except Exception as e:
+                    logger.warning(f"VAD 推理失败，回退识别完整片段: {e}", exc_info=True)
+
+            # 每个检测区间单独识别，时间戳再映射回原始分片坐标。
+            asr_raw_text = ''
+            new_tokens = []
+            new_timestamps = []
+            speech_samples = 0
+            for start, end in speech_regions:
+                segment_samples = samples[start:end]
+                if not len(segment_samples):
+                    continue
+                segment_offset = start / task.samplerate
+                segment_text, tokens, timestamps = self._recognize_samples(
+                    task,
+                    segment_samples,
+                    offset_sec=segment_offset,
+                )
+                asr_raw_text = merge_by_text(asr_raw_text, segment_text)
+                new_tokens.extend(tokens)
+                new_timestamps.extend(timestamps)
+                speech_samples += len(segment_samples)
 
             # 更新基础时序
             result.time_start, result.time_submit = task.time_start, task.time_submit
             result.time_complete = time.time()
 
-            # 4. 路径 A: 简单文本拼接 (主要用于实时回显)
-            asr_raw_text = stream.result.text
+            # 路径 A: 简单文本拼接 (主要用于实时回显)
             logger.info(f'模型输出：{asr_raw_text}')
+            if task.type == 'file' and self.vad:
+                logger.info(
+                    f"VAD 保留 {speech_samples / task.samplerate:.2f}s / "
+                    f"{len(samples) / task.samplerate:.2f}s 音频"
+                )
             console.print(f'\033[0G  模型输出：[cyan]{asr_raw_text}', soft_wrap=True)
             self._process_simple_merge(result, asr_raw_text)
 
-            # 5. 路径 B: 对齐增强 (仅针对文件任务)
-            # 门控：仅在“文件任务”且“引擎不支持时间戳”时，才调用外部 Aligner
-            caps = self.recognizer.capabilities
-            if (task.type == 'file'
-                and EngineCapabilities.TIMESTAMPS not in caps 
-                and self.aligner 
-                and stream.result.text.strip()):
-                
-                logger.debug(f"🚩 [Pipeline] 正在对文件分片执行对齐补齐...")
-                align_res = self.aligner.align(audio=samples, text=stream.result.text, language=task.language, offset_sec=0.0)
-                if align_res and align_res.items:
-                    stream.result.tokens = [it.text for it in align_res.items]
-                    stream.result.timestamps = [it.start_time for it in align_res.items]
-
-
-            # 6. 精确 Token 级拼接 (即便没有对齐器，原生支持时间戳的模型也会走这里)
-            new_tokens = process_tokens_safely(stream.result.tokens)
-            new_timestamps = list(stream.result.timestamps)
+            # 精确 Token 级拼接 (原生时间戳或对齐器结果均可进入此处)
+            new_tokens = process_tokens_safely(new_tokens)
             
             result.tokens, result.timestamps = merge_tokens_by_sequence_matcher(
                 prev_tokens=result.tokens,

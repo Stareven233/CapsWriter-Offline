@@ -74,7 +74,8 @@ class RecognizerWorker:
         self.handler.set_engine(
             recognizer=self.loader.recognizer, 
             punc_model=self.loader.punc_model,
-            aligner=self.loader.aligner
+            aligner=self.loader.aligner,
+            vad=self.loader.vad,
         )
         
         # 4. 通知主进程模型已加载成功
